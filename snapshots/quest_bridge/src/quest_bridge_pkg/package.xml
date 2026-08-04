@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>quest_bridge_pkg</name>
+  <version>0.0.1</version>
+  <description>Quest VR to ROS2 bridge package</description>
+  <maintainer email="user@todo.todo">user</maintainer>
+  <license>TODO: License declaration</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>robot_interface</depend>
+  <depend>quest_bridge_msgs</depend>
+  <depend>tm_msgs</depend>
+  <depend>gripper_contract</depend>
+
+  <exec_depend>python3-glfw</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-opengl</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

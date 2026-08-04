@@ -1,0 +1,11 @@
+std_msgs/Header header
+float32[] actions
+geometry_msgs/Point eef_pos
+geometry_msgs/Quaternion eef_quat
+float32[] eef_rot6d
+float32[] gripper_pos
+float32[] joint_pos
+float32[] joint_vel
+float32[] joint_torque
+float32[] tcp_speed
+float32[] tcp_force

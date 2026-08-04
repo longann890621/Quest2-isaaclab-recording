@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# ROS 2 / colcon build products
+build/
+install/
+log/
+*.bag
+*.db3
+
+# Isaac Sim / IsaacLab runtime outputs
+outputs/
+logs/
+wandb/
+*.kit
+
+# Large datasets
+*.hdf5
+*.h5
+*.zarr/
+datasets/*
+!datasets/README.md
+
+# Local editor and OS state
+.vscode/
+.idea/
+.DS_Store
+
+# Keep source snapshots, but ignore transient files inside them
+snapshots/**/__pycache__/
+snapshots/**/.pytest_cache/
+snapshots/**/.ruff_cache/
+snapshots/**/build/
+snapshots/**/install/
+snapshots/**/log/

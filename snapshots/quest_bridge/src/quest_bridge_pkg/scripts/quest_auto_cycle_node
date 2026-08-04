@@ -1,0 +1,1770 @@
+#!/usr/bin/python3
+
+import argparse
+import os
+import random
+import socket
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+from scipy.spatial.transform import Rotation as R, Slerp
+
+# Prefer the sibling source tree when this entrypoint is executed directly.
+PACKAGE_SOURCE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PACKAGE_SOURCE_ROOT not in sys.path:
+    sys.path.insert(0, PACKAGE_SOURCE_ROOT)
+
+try:
+    import rclpy
+except Exception:
+    rclpy = None
+
+
+def _fallback_gripper_value_is_closed(gripper_value: float) -> bool:
+    return float(gripper_value) < 0.0
+
+
+def _fallback_compute_action_from_robot_obs(prev_obs, curr_obs):
+    prev_eef_pos, prev_eef_quat, _prev_gripper_pos = prev_obs
+    curr_eef_pos, curr_eef_quat, curr_gripper_pos = curr_obs
+
+    prev_eef_pos = np.asarray(prev_eef_pos, dtype=float)
+    curr_eef_pos = np.asarray(curr_eef_pos, dtype=float)
+    prev_rot = R.from_quat(np.asarray(prev_eef_quat, dtype=float))
+    curr_rot = R.from_quat(np.asarray(curr_eef_quat, dtype=float))
+
+    delta_pos = curr_eef_pos - prev_eef_pos
+    delta_rot = curr_rot * prev_rot.inv()
+    delta_euler = delta_rot.as_euler("xyz", degrees=False)
+    gripper_state = float(np.asarray(curr_gripper_pos, dtype=float).reshape(-1)[0])
+    return np.concatenate([delta_pos, delta_euler, [gripper_state]])
+
+
+try:
+    from quest_bridge_pkg.ros_interface import (  # pyright: ignore[reportMissingImports]
+        GRIPPER_CLOSE_VALUE,
+        GRIPPER_OPEN_VALUE,
+        RosInterface,
+        compute_action_from_robot_obs,
+        gripper_value_is_closed,
+    )
+    ROS_INTERFACE_IMPORT_ERROR = None
+except Exception as exc:
+    GRIPPER_OPEN_VALUE = 1.0
+    GRIPPER_CLOSE_VALUE = -1.0
+    RosInterface = None
+    compute_action_from_robot_obs = _fallback_compute_action_from_robot_obs
+    gripper_value_is_closed = _fallback_gripper_value_is_closed
+    ROS_INTERFACE_IMPORT_ERROR = exc
+
+
+DEFAULT_ARM_CONTROL_MODE = "tm_script"
+DEFAULT_CONTROL_RATE_HZ = 10.0
+DEFAULT_OBS_ACTION_RATE_HZ = 60.0
+DEFAULT_HOVER_DISTANCE_M = 0.10
+DEFAULT_PATH_STEP_M = 0.015
+DEFAULT_ROTATION_STEP_DEG = 8.0
+DEFAULT_MOTION_TIMEOUT_S = 30.0
+DEFAULT_FEEDBACK_TIMEOUT_S = 10.0
+DEFAULT_STAGE_SETTLE_WAIT_S = 0.5
+DEFAULT_RECORDING_START_DELAY_S = 0.5
+DEFAULT_GRIP_WAIT_S = 1.0
+DEFAULT_RELEASE_WAIT_S = 1.0
+DEFAULT_POSE_POSITION_TOL_M = 0.01
+DEFAULT_POSE_ROTATION_TOL_DEG = 5.0
+DEFAULT_RESET_POSITION = np.array([0.0, 0.4, 0.2], dtype=float)
+DEFAULT_RESET_RPY_DEG = np.array([-180.0, 0.0, -90.0], dtype=float)
+# Dataset-aligned grasp workspace estimated from
+# data/2026-04-30/160911/dataset_train_fullres.hdf5 close-event p05-p95 bounds.
+# Edit each center and plus/minus value directly to retune the default random
+# low drop envelope in a more readable form.
+DEFAULT_RANDOM_DROP_X_CENTER_M = 0.0295
+DEFAULT_RANDOM_DROP_X_CENTER_M = 0.0
+DEFAULT_RANDOM_DROP_X_PLUS_MINUS_M = 0.2
+DEFAULT_RANDOM_DROP_Y_CENTER_M = 0.4274
+DEFAULT_RANDOM_DROP_Y_PLUS_MINUS_M = 0.0964
+DEFAULT_RANDOM_DROP_Z_CENTER_M = 0.045
+DEFAULT_RANDOM_DROP_Z_PLUS_MINUS_M = 0.00
+DEFAULT_RANDOM_DROP_YAW_CENTER_DEG = -90.0
+DEFAULT_RANDOM_DROP_YAW_PLUS_MINUS_DEG = 45.0
+DEFAULT_RESET_RELEASE_Z_OFFSET_M = 0.002
+DEFAULT_RANDOM_MIN = np.array(
+    [
+        DEFAULT_RANDOM_DROP_X_CENTER_M - DEFAULT_RANDOM_DROP_X_PLUS_MINUS_M,
+        DEFAULT_RANDOM_DROP_Y_CENTER_M - DEFAULT_RANDOM_DROP_Y_PLUS_MINUS_M,
+        DEFAULT_RANDOM_DROP_Z_CENTER_M - DEFAULT_RANDOM_DROP_Z_PLUS_MINUS_M,
+    ],
+    dtype=float,
+)
+DEFAULT_RANDOM_MAX = np.array(
+    [
+        DEFAULT_RANDOM_DROP_X_CENTER_M + DEFAULT_RANDOM_DROP_X_PLUS_MINUS_M,
+        DEFAULT_RANDOM_DROP_Y_CENTER_M + DEFAULT_RANDOM_DROP_Y_PLUS_MINUS_M,
+        DEFAULT_RANDOM_DROP_Z_CENTER_M + DEFAULT_RANDOM_DROP_Z_PLUS_MINUS_M,
+    ],
+    dtype=float,
+)
+DEFAULT_RANDOM_YAW_MIN_DEG = DEFAULT_RANDOM_DROP_YAW_CENTER_DEG - DEFAULT_RANDOM_DROP_YAW_PLUS_MINUS_DEG
+DEFAULT_RANDOM_YAW_MAX_DEG = DEFAULT_RANDOM_DROP_YAW_CENTER_DEG + DEFAULT_RANDOM_DROP_YAW_PLUS_MINUS_DEG
+DEFAULT_DRY_RUN_INITIAL_POSITION = np.array([0.12, 0.48, 0.04], dtype=float)
+DEFAULT_DRY_RUN_INITIAL_RPY_DEG = np.array([-180.0, 0.0, -90.0], dtype=float)
+
+
+@dataclass(frozen=True)
+class PoseTarget:
+    position: np.ndarray
+    quaternion: np.ndarray
+
+    def offset(self, dz: float = 0.0) -> "PoseTarget":
+        offset = np.array([0.0, 0.0, dz], dtype=float)
+        return PoseTarget(
+            position=np.asarray(self.position, dtype=float) + offset,
+            quaternion=np.asarray(self.quaternion, dtype=float).copy(),
+        )
+
+
+@dataclass(frozen=True)
+class StampLike:
+    sec: int
+    nanosec: int
+
+
+@dataclass(frozen=True)
+class ProgressSnapshot:
+    executed_count: int
+    max_count: Optional[int]
+    elapsed_s: float
+    avg_per_execution_s: Optional[float]
+    estimated_total_s: Optional[float]
+    remaining_s: Optional[float]
+    time_limit_s: Optional[float] = None
+    time_limit_remaining_s: Optional[float] = None
+    time_limit_reached: bool = False
+    records_per_second: Optional[float] = None
+    count_finish_time: Optional[datetime] = None
+    time_finish_time: Optional[datetime] = None
+    count_estimate_stable: bool = False
+    estimated_count_by_time_limit: Optional[int] = None
+
+
+def format_clock_time(value: Optional[datetime]) -> str:
+    if value is None:
+        return "尚無資料"
+    return value.strftime("%H:%M:%S")
+
+
+LIVE_PROGRESS_INTERVAL_S = 0.25
+
+
+class LiveStatusPrinter:
+    def __init__(self):
+        self.enabled = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        self._active = False
+        self._last_lines = []
+
+    def _normalize_lines(self, text: str):
+        lines = [line.rstrip() for line in str(text).splitlines()]
+        return lines or [""]
+
+    def _rewind_and_clear(self):
+        if not self._active:
+            return
+
+        sys.stdout.write("\r")
+        for index in range(len(self._last_lines)):
+            sys.stdout.write("\x1b[2K")
+            if index < len(self._last_lines) - 1:
+                sys.stdout.write("\x1b[1A\r")
+
+    def update(self, text: str):
+        if not self.enabled:
+            return
+
+        lines = self._normalize_lines(text)
+        self._rewind_and_clear()
+        sys.stdout.write("\n".join(lines))
+        sys.stdout.flush()
+        self._last_lines = lines
+        self._active = True
+
+    def clear(self):
+        if not self.enabled or not self._active:
+            return
+        self._rewind_and_clear()
+        sys.stdout.flush()
+        self._active = False
+        self._last_lines = []
+
+    def finish(self):
+        if not self.enabled or not self._active:
+            return
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        self._active = False
+        self._last_lines = []
+
+
+LIVE_STATUS_PRINTER = LiveStatusPrinter()
+
+
+def emit_runtime_note(message: str):
+    LIVE_STATUS_PRINTER.clear()
+    print(message)
+
+
+def print_when_not_live(message: str):
+    if LIVE_STATUS_PRINTER.enabled:
+        return
+    print(message)
+
+
+def humanize_stage_label(stage_label: str) -> str:
+    text = str(stage_label or "").strip()
+    if not text:
+        return "執行中"
+    if text.startswith("recording_cycle_"):
+        return f"錄製階段 {text.rsplit('_', 1)[-1]}"
+    if text.startswith("drop_cycle_"):
+        return f"放置階段 {text.rsplit('_', 1)[-1]}"
+    if text.startswith("reset_cycle_"):
+        return f"重置階段 {text.rsplit('_', 1)[-1]}"
+    mapping = {
+        "initial_target_move": "初始目標移動",
+        "initial_reset": "初始重置",
+        "wait": "等待中",
+        "recording_wait": "錄製等待中",
+    }
+    return mapping.get(text, text.replace("_", " "))
+
+
+def format_execution_progress(snapshot: ProgressSnapshot) -> str:
+    if snapshot.max_count is None:
+        return f"已完成 {snapshot.executed_count} 筆"
+    return f"已完成 {snapshot.executed_count}/{snapshot.max_count} 筆"
+
+
+def build_count_limit_segments(snapshot: ProgressSnapshot):
+    if snapshot.max_count is None:
+        return []
+
+    remaining_count = max(snapshot.max_count - snapshot.executed_count, 0)
+    segments = []
+    if snapshot.count_finish_time is not None:
+        finish_label = "預估完成" if snapshot.count_estimate_stable else "暫估完成"
+        segments.append(f"{finish_label} {format_clock_time(snapshot.count_finish_time)}")
+    else:
+        segments.append("預估完成 估算中")
+
+    if snapshot.remaining_s is not None and snapshot.count_finish_time is not None:
+        segments.append(f"剩餘 {remaining_count} 筆 / {format_duration(snapshot.remaining_s)}")
+    else:
+        segments.append(f"剩餘 {remaining_count} 筆")
+    return segments
+
+
+def build_time_limit_segments(snapshot: ProgressSnapshot, progress_tracker: "ProgressTracker"):
+    if snapshot.time_limit_s is None:
+        return []
+
+    deadline_label = "目標時間" if progress_tracker.uses_target_time else "截止時間"
+    segments = []
+    if snapshot.time_finish_time is not None:
+        segments.append(f"{deadline_label} {format_clock_time(snapshot.time_finish_time)}")
+
+    if snapshot.time_limit_remaining_s is not None:
+        segments.append(f"時間剩餘 {format_duration(snapshot.time_limit_remaining_s)}")
+
+    if snapshot.estimated_count_by_time_limit is not None:
+        count_label = "預計" if snapshot.count_estimate_stable else "暫估"
+        segments.append(f"{count_label} {snapshot.estimated_count_by_time_limit} 筆")
+    else:
+        segments.append("預計筆數 估算中")
+    return segments
+
+
+def format_cycle_stage_title(stage_name: str, cycle_index: int, max_cycles: int) -> str:
+    total = str(max_cycles) if max_cycles > 0 else "∞"
+    return f"{stage_name} {cycle_index}/{total}"
+
+
+def build_live_status_line(stage_label: str, progress_tracker: Optional["ProgressTracker"]) -> str:
+    title = humanize_stage_label(stage_label)
+    if progress_tracker is None:
+        return f"[{title}]"
+
+    snapshot = progress_tracker.snapshot()
+    count_summary = " | ".join(build_count_limit_summary_lines(snapshot)) or "次數條件: 未設定"
+    time_summary = " | ".join(build_time_limit_summary_lines(snapshot, progress_tracker)) or "時間條件: 未設定"
+
+    efficiency_segments = []
+    if snapshot.avg_per_execution_s is not None:
+        efficiency_segments.append(f"平均 {format_duration(snapshot.avg_per_execution_s)}/筆")
+    if snapshot.records_per_second is not None and np.isfinite(snapshot.records_per_second):
+        efficiency_segments.append(f"速度 {snapshot.records_per_second:.2f} 筆/秒")
+    efficiency_summary = " | ".join(efficiency_segments) if efficiency_segments else "估算中"
+
+    return "\n".join(
+        [
+            f"[{title}]",
+            f"進度     {format_execution_progress(snapshot)} | 已花費 {format_duration(snapshot.elapsed_s)}",
+            count_summary,
+            time_summary,
+            f"效率     {efficiency_summary}",
+        ]
+    )
+
+
+def parse_target_time(value: str, *, now: Optional[datetime] = None) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+
+    reference_time = now or datetime.now()
+    try:
+        parsed = datetime.strptime(text, "%H:%M:%S")
+    except ValueError as exc:
+        raise ValueError("--target-time 格式必須是 HH:mm:ss，例如 18:30:00。") from exc
+
+    target_time = reference_time.replace(
+        hour=parsed.hour,
+        minute=parsed.minute,
+        second=parsed.second,
+        microsecond=0,
+    )
+    if target_time <= reference_time:
+        target_time += timedelta(days=1)
+    return target_time
+
+
+def time_ns_to_stamp(timestamp_ns: int) -> StampLike:
+    return StampLike(
+        sec=int(timestamp_ns // 1_000_000_000),
+        nanosec=int(timestamp_ns % 1_000_000_000),
+    )
+
+
+class RealRobotBackend:
+    def __init__(self, node_name: str):
+        if RosInterface is None or rclpy is None:
+            raise RuntimeError(
+                "ROS backend is unavailable. Source the ROS2 workspace or use --dry-run."
+            ) from ROS_INTERFACE_IMPORT_ERROR
+        self.ros_app = RosInterface(node_name=node_name)
+
+    def is_running(self) -> bool:
+        return bool(rclpy.ok())
+
+    def spin_once(self):
+        rclpy.spin_once(self.ros_app.node, timeout_sec=0)
+
+    def get_robot_feedback_obs(self, gripper_output_index=0, return_stamp=False):
+        return self.ros_app.get_robot_feedback_obs(
+            gripper_output_index=gripper_output_index,
+            return_stamp=return_stamp,
+        )
+
+    def get_gripper_feedback_pos(self, gripper_output_index=0):
+        return self.ros_app.get_gripper_feedback_pos(gripper_output_index=gripper_output_index)
+
+    def publish_gripper(self, close):
+        self.ros_app.publish_gripper(close=close)
+
+    def publish_pose(self, pos, quat):
+        self.ros_app.publish_pose(pos, quat)
+
+    def publish_tm_script_pose(self, pos, quat, wait_for_completion=True):
+        return self.ros_app.publish_tm_script_pose(
+            pos,
+            quat,
+            wait_for_completion=wait_for_completion,
+        )
+
+    def pub_for_hdf5(self, eef_pos, eef_quat, actions, gripper_state, stamp=None):
+        self.ros_app.pub_for_hdf5(
+            eef_pos,
+            eef_quat,
+            actions,
+            gripper_state,
+            stamp=stamp,
+        )
+
+    def shutdown(self):
+        self.ros_app.shutdown()
+
+
+class DryRunBackend:
+    def __init__(self, args):
+        initial_position = np.array(
+            [args.dry_run_initial_x, args.dry_run_initial_y, args.dry_run_initial_z],
+            dtype=float,
+        )
+        initial_quaternion = R.from_euler(
+            "xyz",
+            [
+                args.dry_run_initial_roll_deg,
+                args.dry_run_initial_pitch_deg,
+                args.dry_run_initial_yaw_deg,
+            ],
+            degrees=True,
+        ).as_quat()
+        self.current_pose = PoseTarget(initial_position, normalize_quaternion_xyzw(initial_quaternion))
+        self.current_gripper_state = GRIPPER_OPEN_VALUE
+        self.command_count = 0
+        self.hdf5_publish_count = 0
+        self.verbose = bool(args.dry_run_verbose)
+        self.active = True
+
+    def is_running(self) -> bool:
+        return self.active
+
+    def spin_once(self):
+        return None
+
+    def get_robot_feedback_obs(self, gripper_output_index=0, return_stamp=False):
+        _ = gripper_output_index
+        feedback_obs = (
+            np.asarray(self.current_pose.position, dtype=float).tolist(),
+            np.asarray(self.current_pose.quaternion, dtype=float).tolist(),
+            [float(self.current_gripper_state)],
+        )
+        if return_stamp:
+            return feedback_obs, time_ns_to_stamp(time.time_ns())
+        return feedback_obs
+
+    def get_gripper_feedback_pos(self, gripper_output_index=0):
+        _ = gripper_output_index
+        return float(self.current_gripper_state)
+
+    def publish_gripper(self, close):
+        self.current_gripper_state = GRIPPER_CLOSE_VALUE if close else GRIPPER_OPEN_VALUE
+        if self.verbose:
+            state_label = "closed" if close else "open"
+            emit_runtime_note(f"[dry-run] gripper -> {state_label}")
+
+    def publish_pose(self, pos, quat):
+        self.command_count += 1
+        self.current_pose = PoseTarget(
+            np.asarray(pos, dtype=float).copy(),
+            normalize_quaternion_xyzw(quat),
+        )
+        if self.verbose:
+            emit_runtime_note(
+                f"[dry-run] pose command #{self.command_count}: {pose_to_string(self.current_pose)}"
+            )
+
+    def publish_tm_script_pose(self, pos, quat, wait_for_completion=True):
+        _ = wait_for_completion
+        self.publish_pose(pos, quat)
+        return True
+
+    def pub_for_hdf5(self, eef_pos, eef_quat, actions, gripper_state, stamp=None):
+        _ = stamp
+        self.hdf5_publish_count += 1
+        if self.verbose:
+            pos = np.asarray(eef_pos, dtype=float)
+            action = np.asarray(actions, dtype=float)
+            emit_runtime_note(
+                "[dry-run] /robot_state "
+                f"#{self.hdf5_publish_count}: pos=({pos[0]:.4f}, {pos[1]:.4f}, {pos[2]:.4f}), "
+                f"gripper={float(gripper_state):.1f}, action={np.round(action, 4).tolist()}"
+            )
+
+    def shutdown(self):
+        self.active = False
+        emit_runtime_note(
+            "[dry-run] summary: "
+            f"pose_commands={self.command_count}, robot_state_samples={self.hdf5_publish_count}"
+        )
+
+
+class HandshakeClient:
+    """TCP handshake client.
+
+    Protocol (newline-delimited text):
+      Server → Client:  READY  (server armed, episode may begin)
+                        PONG   (keepalive reply)
+                        BYE    (server shutting down)
+      Client → Server:  DONE   (episode finished, please save)
+                                                FINISH (all requested episodes are complete; please close session)
+                        PING   (keepalive)
+
+    Usage:
+      hs = HandshakeClient("localhost", 7777)
+      hs.connect_with_retry(timeout_s=60)
+      # before recording stage:
+      hs.wait_for_ready(timeout_s=120)
+      hs.clear_ready()
+      # ... run episode ...
+      # after grip wait:
+      hs.send_done()
+      # ... run reset stage (server saves in parallel) ...
+      # before next recording stage:
+      hs.wait_for_ready(timeout_s=120)
+      hs.clear_ready()
+            # after the final cycle:
+            hs.send_finish()
+      hs.stop()
+    """
+
+    _RECV_TIMEOUT_S = 1.0
+
+    def __init__(self, host: str = "localhost", port: int = 7777):
+        self.host = host
+        self.port = port
+        self._sock: Optional[socket.socket] = None
+        self._lock = threading.Lock()
+        self._ready_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._recv_thread: Optional[threading.Thread] = None
+
+    def connect_with_retry(self, timeout_s: float = 60.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        attempt = 0
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            attempt += 1
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(3.0)
+                sock.connect((self.host, self.port))
+                sock.settimeout(self._RECV_TIMEOUT_S)
+                with self._lock:
+                    self._sock = sock
+                self._recv_thread = threading.Thread(
+                    target=self._recv_loop, name="handshake-recv", daemon=True
+                )
+                self._recv_thread.start()
+                emit_runtime_note(f"[Handshake] Connected to {self.host}:{self.port}")
+                return True
+            except OSError as exc:
+                if attempt == 1:
+                    emit_runtime_note(
+                        f"[Handshake] Connecting to {self.host}:{self.port} "
+                        f"(will retry for {timeout_s:.0f}s): {exc}"
+                    )
+                time.sleep(2.0)
+        emit_runtime_note(f"[Handshake] Could not connect after {timeout_s:.0f}s — proceeding without handshake")
+        return False
+
+    def _recv_loop(self):
+        buf = ""
+        with self._lock:
+            conn = self._sock
+        if conn is None:
+            return
+        while not self._stop_event.is_set():
+            try:
+                chunk = conn.recv(256)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    line = line.strip()
+                    if line == "READY":
+                        self._ready_event.set()
+                    elif line == "BYE":
+                        emit_runtime_note("[Handshake] Server is shutting down")
+                        self._stop_event.set()
+                        return
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+        with self._lock:
+            self._sock = None
+        emit_runtime_note("[Handshake] Disconnected from server")
+
+    def wait_for_ready(self, timeout_s: float = 120.0) -> bool:
+        """Block until READY received or timeout. Returns True if READY received."""
+        got = self._ready_event.wait(timeout=timeout_s)
+        if not got:
+            emit_runtime_note(f"[Handshake] Timeout waiting for READY ({timeout_s:.0f}s) — proceeding anyway")
+        return got
+
+    def clear_ready(self):
+        self._ready_event.clear()
+
+    def _send_line(self, line: str) -> bool:
+        with self._lock:
+            conn = self._sock
+        if conn is None:
+            emit_runtime_note(f"[Handshake] No connection — cannot send {line}")
+            return False
+        try:
+            conn.sendall(f"{line}\n".encode("utf-8"))
+            return True
+        except OSError as exc:
+            emit_runtime_note(f"[Handshake] Failed to send {line}: {exc}")
+            return False
+
+    def send_done(self) -> bool:
+        """Notify server that the recording episode is finished."""
+        return self._send_line("DONE")
+
+    def send_finish(self) -> bool:
+        """Notify server that all requested episodes are complete and the session can close."""
+        return self._send_line("FINISH")
+
+    def stop(self):
+        self._stop_event.set()
+        with self._lock:
+            conn = self._sock
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+class RecordingPublisher:
+    def __init__(self, backend, obs_action_interval: float):
+        self.backend = backend
+        self.obs_action_interval = obs_action_interval
+        self.prev_feedback_obs = None
+        self.prev_feedback_stamp = None
+        self.prev_feedback_quat = None
+        self.last_obs_action_time = 0.0
+        self.published_sample_count = 0
+
+    def reset(self):
+        self.prev_feedback_obs = None
+        self.prev_feedback_stamp = None
+        self.prev_feedback_quat = None
+        self.last_obs_action_time = 0.0
+        self.published_sample_count = 0
+
+    def sample_feedback_obs(self):
+        feedback_sample = self.backend.get_robot_feedback_obs(
+            gripper_output_index=0,
+            return_stamp=True,
+        )
+        if feedback_sample is None:
+            feedback_obs = None
+            feedback_stamp = None
+        else:
+            feedback_obs, feedback_stamp = feedback_sample
+        feedback_obs, self.prev_feedback_quat = canonicalize_feedback_obs(
+            feedback_obs,
+            self.prev_feedback_quat,
+        )
+        return feedback_obs, feedback_stamp
+
+    def maybe_publish(self, now: float, feedback_obs, feedback_stamp=None):
+        if feedback_obs is None:
+            return
+        if self.obs_action_interval > 0.0 and (now - self.last_obs_action_time) < self.obs_action_interval:
+            return
+
+        if self.prev_feedback_obs is not None and self.prev_feedback_stamp is not None:
+            realized_action = compute_action_from_robot_obs(self.prev_feedback_obs, feedback_obs)
+            prev_eef_pos, prev_eef_quat, prev_gripper_pos = self.prev_feedback_obs
+            self.backend.pub_for_hdf5(
+                prev_eef_pos,
+                prev_eef_quat,
+                realized_action,
+                prev_gripper_pos[0],
+                stamp=self.prev_feedback_stamp,
+            )
+            self.published_sample_count += 1
+
+        self.prev_feedback_obs = feedback_obs
+        self.prev_feedback_stamp = feedback_stamp
+        self.last_obs_action_time = now
+
+
+def normalize_quaternion_xyzw(quaternion) -> np.ndarray:
+    quat = np.asarray(quaternion, dtype=float).reshape(4,)
+    norm = float(np.linalg.norm(quat))
+    if not np.isfinite(norm) or norm <= 1e-8:
+        return np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
+    return quat / norm
+
+
+def canonicalize_quaternion_xyzw(quaternion, prev_quaternion=None) -> np.ndarray:
+    quat = normalize_quaternion_xyzw(quaternion)
+    if prev_quaternion is not None:
+        prev = normalize_quaternion_xyzw(prev_quaternion)
+        if float(np.dot(quat, prev)) < 0.0:
+            quat = -quat
+    elif float(quat[3]) < 0.0:
+        quat = -quat
+    return quat
+
+
+def canonicalize_feedback_obs(feedback_obs, prev_quaternion=None):
+    if feedback_obs is None:
+        return None, prev_quaternion
+
+    eef_pos, eef_quat, gripper_pos = feedback_obs
+    canonical_quat = canonicalize_quaternion_xyzw(eef_quat, prev_quaternion)
+    return (eef_pos, canonical_quat.tolist(), gripper_pos), canonical_quat
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Automatic cyclic recording node based on quest_bridge feedback/control interfaces.",
+    )
+    parser.add_argument(
+        "--arm-control-mode",
+        choices=["target_pose", "tm_script"],
+        default=DEFAULT_ARM_CONTROL_MODE,
+        help="Choose how arm targets are sent to the robot.",
+    )
+    parser.add_argument(
+        "--control-rate-hz",
+        type=float,
+        default=DEFAULT_CONTROL_RATE_HZ,
+        help="Target pose command rate in Hz while replaying the planned path.",
+    )
+    parser.add_argument(
+        "--obs-action-rate-hz",
+        type=float,
+        default=DEFAULT_OBS_ACTION_RATE_HZ,
+        help="Maximum /robot_state publish rate during the recording stage. Use 0 for unlimited.",
+    )
+    parser.add_argument(
+        "--hover-distance-m",
+        type=float,
+        default=DEFAULT_HOVER_DISTANCE_M,
+        help="Vertical offset above the target/drop/reset pose used for safe approach and lift.",
+    )
+    parser.add_argument(
+        "--path-step-m",
+        type=float,
+        default=DEFAULT_PATH_STEP_M,
+        help="Maximum linear interpolation step for generated waypoints.",
+    )
+    parser.add_argument(
+        "--rotation-step-deg",
+        type=float,
+        default=DEFAULT_ROTATION_STEP_DEG,
+        help="Maximum rotation interpolation step in degrees for generated waypoints.",
+    )
+    parser.add_argument(
+        "--motion-timeout-s",
+        type=float,
+        default=DEFAULT_MOTION_TIMEOUT_S,
+        help="Timeout for each move stage.",
+    )
+    parser.add_argument(
+        "--feedback-timeout-s",
+        type=float,
+        default=DEFAULT_FEEDBACK_TIMEOUT_S,
+        help="Timeout while waiting for the first valid robot feedback sample.",
+    )
+    parser.add_argument(
+        "--stage-settle-wait-s",
+        type=float,
+        default=DEFAULT_STAGE_SETTLE_WAIT_S,
+        help="Extra seconds to wait after each move stage so the robot can settle at the target pose.",
+    )
+    parser.add_argument(
+        "--recording-start-delay-s",
+        type=float,
+        default=DEFAULT_RECORDING_START_DELAY_S,
+        help="Seconds to keep publishing /robot_state at the start pose before beginning the recording-stage motion.",
+    )
+    parser.add_argument(
+        "--grip-wait-s",
+        type=float,
+        default=DEFAULT_GRIP_WAIT_S,
+        help="Seconds to keep recording after sending the close-gripper command.",
+    )
+    parser.add_argument(
+        "--release-wait-s",
+        type=float,
+        default=DEFAULT_RELEASE_WAIT_S,
+        help="Seconds to wait after opening the gripper during reset.",
+    )
+    parser.add_argument(
+        "--pose-position-tol-m",
+        type=float,
+        default=DEFAULT_POSE_POSITION_TOL_M,
+        help="Position tolerance used to consider a move complete.",
+    )
+    parser.add_argument(
+        "--pose-rotation-tol-deg",
+        type=float,
+        default=DEFAULT_POSE_ROTATION_TOL_DEG,
+        help="Orientation tolerance used to consider a move complete.",
+    )
+    parser.add_argument(
+        "--reset-x",
+        type=float,
+        default=float(DEFAULT_RESET_POSITION[0]),
+        help="Reset pose X in meters.",
+    )
+    parser.add_argument(
+        "--reset-y",
+        type=float,
+        default=float(DEFAULT_RESET_POSITION[1]),
+        help="Reset pose Y in meters.",
+    )
+    parser.add_argument(
+        "--reset-z",
+        type=float,
+        default=float(DEFAULT_RESET_POSITION[2]),
+        help="Reset pose Z in meters.",
+    )
+    parser.add_argument(
+        "--reset-roll-deg",
+        type=float,
+        default=float(DEFAULT_RESET_RPY_DEG[0]),
+        help="Reset pose roll in degrees.",
+    )
+    parser.add_argument(
+        "--reset-pitch-deg",
+        type=float,
+        default=float(DEFAULT_RESET_RPY_DEG[1]),
+        help="Reset pose pitch in degrees.",
+    )
+    parser.add_argument(
+        "--reset-yaw-deg",
+        type=float,
+        default=float(DEFAULT_RESET_RPY_DEG[2]),
+        help="Reset pose yaw in degrees.",
+    )
+    parser.add_argument(
+        "--random-x-min",
+        type=float,
+        default=float(DEFAULT_RANDOM_MIN[0]),
+        help="Random low drop-pose minimum X in meters.",
+    )
+    parser.add_argument(
+        "--random-x-max",
+        type=float,
+        default=float(DEFAULT_RANDOM_MAX[0]),
+        help="Random low drop-pose maximum X in meters.",
+    )
+    parser.add_argument(
+        "--random-y-min",
+        type=float,
+        default=float(DEFAULT_RANDOM_MIN[1]),
+        help="Random low drop-pose minimum Y in meters.",
+    )
+    parser.add_argument(
+        "--random-y-max",
+        type=float,
+        default=float(DEFAULT_RANDOM_MAX[1]),
+        help="Random low drop-pose maximum Y in meters.",
+    )
+    parser.add_argument(
+        "--random-z-min",
+        type=float,
+        default=float(DEFAULT_RANDOM_MIN[2]),
+        help="Random low drop-pose minimum Z in meters.",
+    )
+    parser.add_argument(
+        "--random-z-max",
+        type=float,
+        default=float(DEFAULT_RANDOM_MAX[2]),
+        help="Random low drop-pose maximum Z in meters.",
+    )
+    parser.add_argument(
+        "--reset-release-z-offset-m",
+        type=float,
+        default=DEFAULT_RESET_RELEASE_Z_OFFSET_M,
+        help=(
+            "Extra Z offset applied only to the reset-stage drop command before opening the gripper. "
+            "When non-zero, the next recorded target pose stays at the original sampled drop pose."
+        ),
+    )
+    parser.add_argument(
+        "--random-seed",
+        type=int,
+        default=None,
+        help="Optional deterministic seed for random drop sampling.",
+    )
+    parser.add_argument(
+        "--random-yaw-min-deg",
+        type=float,
+        default=DEFAULT_RANDOM_YAW_MIN_DEG,
+        help="Minimum absolute yaw in degrees for the random low drop pose.",
+    )
+    parser.add_argument(
+        "--random-yaw-max-deg",
+        type=float,
+        default=DEFAULT_RANDOM_YAW_MAX_DEG,
+        help="Maximum absolute yaw in degrees for the random low drop pose.",
+    )
+    parser.add_argument(
+        "--initial-target-mode",
+        choices=["random", "manual"],
+        default="random",
+        help=(
+            "How to determine the first target pose. "
+            "'random' samples a random pose, moves there automatically, and waits for user confirmation. "
+            "'manual' keeps the legacy workflow where you move the robot to the first target pose yourself."
+        ),
+    )
+    parser.add_argument(
+        "--skip-initial-target-confirmation",
+        action="store_true",
+        help=(
+            "When --initial-target-mode=random, continue immediately after reaching the sampled "
+            "initial target pose instead of waiting for Enter."
+        ),
+    )
+    parser.add_argument(
+        "--tm-script-blocking",
+        action="store_true",
+        help="Wait for each TM send_script service response before sending the next pose command.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run the full state machine without ROS or robot motion. Pose, gripper, and /robot_state are simulated.",
+    )
+    parser.add_argument(
+        "--dry-run-verbose",
+        action="store_true",
+        help="Print each simulated pose command and /robot_state sample in dry-run mode.",
+    )
+    parser.add_argument(
+        "--max-cycles",
+        "--max-episodes",
+        dest="max_cycles",
+        type=int,
+        default=0,
+        help="最大錄製次數。0 表示不限制。",
+    )
+    parser.add_argument(
+        "--dry-run-initial-x",
+        type=float,
+        default=float(DEFAULT_DRY_RUN_INITIAL_POSITION[0]),
+        help="Initial simulated target X in meters for dry-run mode.",
+    )
+    parser.add_argument(
+        "--dry-run-initial-y",
+        type=float,
+        default=float(DEFAULT_DRY_RUN_INITIAL_POSITION[1]),
+        help="Initial simulated target Y in meters for dry-run mode.",
+    )
+    parser.add_argument(
+        "--dry-run-initial-z",
+        type=float,
+        default=float(DEFAULT_DRY_RUN_INITIAL_POSITION[2]),
+        help="Initial simulated target Z in meters for dry-run mode.",
+    )
+    parser.add_argument(
+        "--dry-run-initial-roll-deg",
+        type=float,
+        default=float(DEFAULT_DRY_RUN_INITIAL_RPY_DEG[0]),
+        help="Initial simulated target roll in degrees for dry-run mode.",
+    )
+    parser.add_argument(
+        "--dry-run-initial-pitch-deg",
+        type=float,
+        default=float(DEFAULT_DRY_RUN_INITIAL_RPY_DEG[1]),
+        help="Initial simulated target pitch in degrees for dry-run mode.",
+    )
+    parser.add_argument(
+        "--dry-run-initial-yaw-deg",
+        type=float,
+        default=float(DEFAULT_DRY_RUN_INITIAL_RPY_DEG[2]),
+        help="Initial simulated target yaw in degrees for dry-run mode.",
+    )
+    parser.add_argument(
+        "--handshake-port",
+        type=int,
+        default=0,
+        help=(
+            "Enable Client-Server handshake: connect to recorder server on this TCP port. "
+            "0 = disabled (free-running mode). Recommended: 7777."
+        ),
+    )
+    parser.add_argument(
+        "--handshake-host",
+        type=str,
+        default="localhost",
+        help="Hostname or IP of the recorder server (default: localhost).",
+    )
+    parser.add_argument(
+        "--handshake-connect-timeout-s",
+        type=float,
+        default=60.0,
+        help="Seconds to retry connecting to the recorder server at startup (default: 60).",
+    )
+    parser.add_argument(
+        "--handshake-ready-timeout-s",
+        type=float,
+        default=120.0,
+        help="Seconds to wait for a READY signal from the recorder server per episode (default: 120).",
+    )
+    parser.add_argument(
+        "--max-time",
+        type=float,
+        default=0.0,
+        help="最大錄製時間（分鐘）。0 表示不限制；會等目前 cycle 完成後才停止。",
+    )
+    parser.add_argument(
+        "--target-time",
+        type=str,
+        default="",
+        help="直接設定完成時間，格式 HH:mm:ss；若同時設定 --max-time，則以這個時間為準。",
+    )
+    return parser.parse_args()
+
+
+def build_reset_pose(args) -> PoseTarget:
+    reset_position = np.array([args.reset_x, args.reset_y, args.reset_z], dtype=float)
+    reset_quaternion = R.from_euler(
+        "xyz",
+        [args.reset_roll_deg, args.reset_pitch_deg, args.reset_yaw_deg],
+        degrees=True,
+    ).as_quat()
+    return PoseTarget(reset_position, normalize_quaternion_xyzw(reset_quaternion))
+
+
+def pose_from_feedback_obs(feedback_obs) -> PoseTarget:
+    eef_pos, eef_quat, _gripper_pos = feedback_obs
+    return PoseTarget(
+        position=np.asarray(eef_pos, dtype=float),
+        quaternion=normalize_quaternion_xyzw(eef_quat),
+    )
+
+
+def pose_to_string(pose: PoseTarget) -> str:
+    pos = np.asarray(pose.position, dtype=float)
+    quat = np.asarray(pose.quaternion, dtype=float)
+    return (
+        f"pos=({pos[0]:.4f}, {pos[1]:.4f}, {pos[2]:.4f}), "
+        f"quat=({quat[0]:.4f}, {quat[1]:.4f}, {quat[2]:.4f}, {quat[3]:.4f})"
+    )
+
+
+def rotation_distance_deg(lhs_quaternion, rhs_quaternion) -> float:
+    lhs_rot = R.from_quat(normalize_quaternion_xyzw(lhs_quaternion))
+    rhs_rot = R.from_quat(normalize_quaternion_xyzw(rhs_quaternion))
+    delta_rot = rhs_rot * lhs_rot.inv()
+    return float(np.linalg.norm(delta_rot.as_rotvec()) * 180.0 / np.pi)
+
+
+def pose_is_close(current_pose: PoseTarget, goal_pose: PoseTarget, pos_tol_m: float, rot_tol_deg: float) -> bool:
+    pos_error = float(
+        np.linalg.norm(
+            np.asarray(current_pose.position, dtype=float) - np.asarray(goal_pose.position, dtype=float)
+        )
+    )
+    rot_error = rotation_distance_deg(current_pose.quaternion, goal_pose.quaternion)
+    return pos_error <= pos_tol_m and rot_error <= rot_tol_deg
+
+
+def interpolate_pose_segment(
+    start_pose: PoseTarget,
+    goal_pose: PoseTarget,
+    path_step_m: float,
+    rotation_step_deg: float,
+):
+    start_pos = np.asarray(start_pose.position, dtype=float)
+    goal_pos = np.asarray(goal_pose.position, dtype=float)
+    distance = float(np.linalg.norm(goal_pos - start_pos))
+    rotation_delta = R.from_quat(goal_pose.quaternion) * R.from_quat(start_pose.quaternion).inv()
+    rotation_angle = float(np.linalg.norm(rotation_delta.as_rotvec()))
+    max_linear_step = max(float(path_step_m), 1e-6)
+    max_rotation_step = np.deg2rad(max(float(rotation_step_deg), 1e-3))
+    num_steps = int(np.ceil(max(distance / max_linear_step, rotation_angle / max_rotation_step, 1.0)))
+
+    slerp = Slerp(
+        [0.0, 1.0],
+        R.from_quat(
+            np.stack(
+                [
+                    normalize_quaternion_xyzw(start_pose.quaternion),
+                    normalize_quaternion_xyzw(goal_pose.quaternion),
+                ],
+                axis=0,
+            )
+        ),
+    )
+
+    waypoints = []
+    for index in range(1, num_steps + 1):
+        alpha = float(index) / float(num_steps)
+        interpolated_pos = start_pos + alpha * (goal_pos - start_pos)
+        interpolated_quat = slerp([alpha]).as_quat()[0]
+        waypoints.append(PoseTarget(interpolated_pos, interpolated_quat))
+    return waypoints
+
+
+def concatenate_segments(*segments):
+    path = []
+    for segment in segments:
+        path.extend(segment)
+    return path
+
+
+def build_recording_path(start_pose: PoseTarget, target_pose: PoseTarget, args):
+    hover_pose = target_pose.offset(dz=args.hover_distance_m)
+    return concatenate_segments(
+        interpolate_pose_segment(start_pose, hover_pose, args.path_step_m, args.rotation_step_deg),
+        interpolate_pose_segment(hover_pose, target_pose, args.path_step_m, args.rotation_step_deg),
+    )
+
+
+def build_drop_path(start_pose: PoseTarget, drop_pose: PoseTarget, args):
+    lift_pose = start_pose.offset(dz=args.hover_distance_m)
+    drop_hover_pose = drop_pose.offset(dz=args.hover_distance_m)
+    return concatenate_segments(
+        interpolate_pose_segment(start_pose, lift_pose, args.path_step_m, args.rotation_step_deg),
+        interpolate_pose_segment(lift_pose, drop_hover_pose, args.path_step_m, args.rotation_step_deg),
+        interpolate_pose_segment(drop_hover_pose, drop_pose, args.path_step_m, args.rotation_step_deg),
+    )
+
+
+def build_reset_path(start_pose: PoseTarget, reset_pose: PoseTarget, args):
+    lift_pose = start_pose.offset(dz=args.hover_distance_m)
+    reset_hover_pose = reset_pose.offset(dz=args.hover_distance_m)
+    return concatenate_segments(
+        interpolate_pose_segment(start_pose, lift_pose, args.path_step_m, args.rotation_step_deg),
+        interpolate_pose_segment(lift_pose, reset_hover_pose, args.path_step_m, args.rotation_step_deg),
+        interpolate_pose_segment(reset_hover_pose, reset_pose, args.path_step_m, args.rotation_step_deg),
+    )
+
+
+def send_pose_command(backend, pose: PoseTarget, args) -> bool:
+    if args.arm_control_mode == "tm_script":
+        return backend.publish_tm_script_pose(
+            pose.position,
+            pose.quaternion,
+            wait_for_completion=args.tm_script_blocking,
+        )
+    backend.publish_pose(pose.position, pose.quaternion)
+    return True
+
+
+def wait_for_feedback_obs(backend, timeout_s: float):
+    start_time = time.monotonic()
+    prev_quaternion = None
+    while backend.is_running():
+        backend.spin_once()
+        feedback_obs = backend.get_robot_feedback_obs(gripper_output_index=0)
+        feedback_obs, prev_quaternion = canonicalize_feedback_obs(feedback_obs, prev_quaternion)
+        if feedback_obs is not None:
+            return feedback_obs
+        if timeout_s > 0.0 and (time.monotonic() - start_time) >= timeout_s:
+            raise TimeoutError("Timed out while waiting for the first valid robot feedback sample.")
+        time.sleep(0.01)
+    raise KeyboardInterrupt
+
+
+def wait_for_gripper_feedback(backend, timeout_s: float):
+    start_time = time.monotonic()
+    while backend.is_running():
+        backend.spin_once()
+        gripper_pos = backend.get_gripper_feedback_pos(gripper_output_index=0)
+        if gripper_pos is not None:
+            return float(gripper_pos)
+        if timeout_s > 0.0 and (time.monotonic() - start_time) >= timeout_s:
+            raise TimeoutError("Timed out while waiting for the first gripper feedback sample.")
+        time.sleep(0.01)
+    raise KeyboardInterrupt
+
+
+def execute_pose_sequence(
+    backend,
+    pose_sequence,
+    args,
+    stage_name: str,
+    recorder: Optional[RecordingPublisher] = None,
+    progress_tracker: Optional["ProgressTracker"] = None,
+):
+    if not pose_sequence:
+        feedback_obs = wait_for_feedback_obs(backend, timeout_s=args.feedback_timeout_s)
+        return pose_from_feedback_obs(feedback_obs)
+
+    control_interval = 1.0 / max(args.control_rate_hz, 1e-6)
+    command_index = 0
+    last_command_time = time.monotonic() - control_interval
+    deadline = time.monotonic() + args.motion_timeout_s
+    prev_quaternion = None
+    goal_pose = pose_sequence[-1]
+    last_progress_report_time = time.monotonic() - LIVE_PROGRESS_INTERVAL_S
+
+    while backend.is_running():
+        now = time.monotonic()
+        backend.spin_once()
+
+        if recorder is not None:
+            feedback_obs, feedback_stamp = recorder.sample_feedback_obs()
+            recorder.maybe_publish(now, feedback_obs, feedback_stamp)
+        else:
+            feedback_obs = backend.get_robot_feedback_obs(gripper_output_index=0)
+            feedback_obs, prev_quaternion = canonicalize_feedback_obs(feedback_obs, prev_quaternion)
+
+        current_pose = pose_from_feedback_obs(feedback_obs) if feedback_obs is not None else None
+
+        if (now - last_progress_report_time) >= LIVE_PROGRESS_INTERVAL_S:
+            LIVE_STATUS_PRINTER.update(build_live_status_line(stage_name, progress_tracker))
+            last_progress_report_time = now
+
+        if command_index < len(pose_sequence) and (now - last_command_time) >= control_interval:
+            publish_ok = send_pose_command(backend, pose_sequence[command_index], args)
+            if publish_ok:
+                last_command_time = now
+                command_index += 1
+
+        if command_index >= len(pose_sequence) and current_pose is not None:
+            if pose_is_close(
+                current_pose,
+                goal_pose,
+                pos_tol_m=args.pose_position_tol_m,
+                rot_tol_deg=args.pose_rotation_tol_deg,
+            ):
+                return current_pose
+
+        if now >= deadline:
+            raise TimeoutError(f"Timed out while executing stage '{stage_name}'.")
+
+        time.sleep(0.001)
+
+    raise KeyboardInterrupt
+
+
+def wait_with_optional_recording(
+    backend,
+    duration_s: float,
+    recorder: Optional[RecordingPublisher] = None,
+    progress_tracker: Optional["ProgressTracker"] = None,
+    status_label: str = "wait",
+):
+    end_time = time.monotonic() + max(duration_s, 0.0)
+    prev_quaternion = None
+    latest_pose = None
+    last_progress_report_time = time.monotonic() - LIVE_PROGRESS_INTERVAL_S
+
+    while backend.is_running() and time.monotonic() < end_time:
+        now = time.monotonic()
+        backend.spin_once()
+
+        if recorder is not None:
+            feedback_obs, feedback_stamp = recorder.sample_feedback_obs()
+            recorder.maybe_publish(now, feedback_obs, feedback_stamp)
+        else:
+            feedback_obs = backend.get_robot_feedback_obs(gripper_output_index=0)
+            feedback_obs, prev_quaternion = canonicalize_feedback_obs(feedback_obs, prev_quaternion)
+
+        if feedback_obs is not None:
+            latest_pose = pose_from_feedback_obs(feedback_obs)
+
+        if (now - last_progress_report_time) >= LIVE_PROGRESS_INTERVAL_S:
+            LIVE_STATUS_PRINTER.update(build_live_status_line(status_label, progress_tracker))
+            last_progress_report_time = now
+
+        time.sleep(0.001)
+
+    return latest_pose
+
+
+def sample_random_drop_pose(args, rng: random.Random, reference_quaternion) -> PoseTarget:
+    position = np.array(
+        [
+            rng.uniform(args.random_x_min, args.random_x_max),
+            rng.uniform(args.random_y_min, args.random_y_max),
+            rng.uniform(args.random_z_min, args.random_z_max),
+        ],
+        dtype=float,
+    )
+    if args.random_yaw_min_deg == 0.0 and args.random_yaw_max_deg == 0.0:
+        rotated_quaternion = normalize_quaternion_xyzw(reference_quaternion)
+    else:
+        sampled_yaw_deg = rng.uniform(args.random_yaw_min_deg, args.random_yaw_max_deg)
+        reference_euler_deg = R.from_quat(normalize_quaternion_xyzw(reference_quaternion)).as_euler(
+            "xyz",
+            degrees=True,
+        )
+        reference_euler_deg[2] = sampled_yaw_deg
+        rotated_quaternion = R.from_euler("xyz", reference_euler_deg, degrees=True).as_quat()
+    return PoseTarget(position, normalize_quaternion_xyzw(rotated_quaternion))
+
+
+def ensure_valid_args(args):
+    if args.control_rate_hz <= 0.0:
+        raise ValueError("--control-rate-hz must be > 0.")
+    if args.obs_action_rate_hz < 0.0:
+        raise ValueError("--obs-action-rate-hz must be >= 0.")
+    if args.hover_distance_m < 0.0:
+        raise ValueError("--hover-distance-m must be >= 0.")
+    if args.path_step_m <= 0.0:
+        raise ValueError("--path-step-m must be > 0.")
+    if args.rotation_step_deg <= 0.0:
+        raise ValueError("--rotation-step-deg must be > 0.")
+    if args.motion_timeout_s <= 0.0:
+        raise ValueError("--motion-timeout-s must be > 0.")
+    if args.feedback_timeout_s <= 0.0:
+        raise ValueError("--feedback-timeout-s must be > 0.")
+    if args.stage_settle_wait_s < 0.0:
+        raise ValueError("--stage-settle-wait-s must be >= 0.")
+    if args.recording_start_delay_s < 0.0:
+        raise ValueError("--recording-start-delay-s must be >= 0.")
+    if args.pose_position_tol_m <= 0.0:
+        raise ValueError("--pose-position-tol-m must be > 0.")
+    if args.pose_rotation_tol_deg <= 0.0:
+        raise ValueError("--pose-rotation-tol-deg must be > 0.")
+    if args.random_x_min > args.random_x_max:
+        raise ValueError("--random-x-min must be <= --random-x-max.")
+    if args.random_y_min > args.random_y_max:
+        raise ValueError("--random-y-min must be <= --random-y-max.")
+    if args.random_z_min > args.random_z_max:
+        raise ValueError("--random-z-min must be <= --random-z-max.")
+    if not np.isfinite(args.reset_release_z_offset_m):
+        raise ValueError("--reset-release-z-offset-m must be finite.")
+    if args.random_yaw_min_deg > args.random_yaw_max_deg:
+        raise ValueError("--random-yaw-min-deg must be <= --random-yaw-max-deg.")
+    if args.max_cycles < 0:
+        raise ValueError("--max-cycles must be >= 0.")
+    if args.max_time < 0.0:
+        raise ValueError("--max-time must be >= 0.")
+
+
+def build_backend(args):
+    if args.dry_run:
+        return DryRunBackend(args)
+    return RealRobotBackend(node_name="quest_auto_cycle_recorder")
+
+
+class ProgressTracker:
+    def __init__(self, max_cycles: int, max_time_min: float = 0.0, target_time: str = ""):
+        self.max_cycles = int(max_cycles)
+        self.process_start_time = time.monotonic()
+        self.process_start_wall_time = datetime.now()
+        self.first_cycle_start_time = None
+        self.started_cycle_count = 0
+        self.completed_cycle_count = 0
+        self.target_time = str(target_time or "").strip()
+        self.target_finish_time = parse_target_time(self.target_time, now=self.process_start_wall_time)
+        if self.target_finish_time is not None:
+            self.max_time_s = max(
+                (self.target_finish_time - self.process_start_wall_time).total_seconds(),
+                0.0,
+            )
+        else:
+            self.max_time_s = max(float(max_time_min), 0.0) * 60.0
+        self.time_finish_time = (
+            self.target_finish_time
+            if self.target_finish_time is not None
+            else (
+                self.process_start_wall_time + timedelta(seconds=self.max_time_s)
+                if self.max_time_s > 0.0
+                else None
+            )
+        )
+
+    @property
+    def has_time_limit(self) -> bool:
+        return self.max_time_s > 0.0
+
+    @property
+    def uses_target_time(self) -> bool:
+        return self.target_finish_time is not None
+
+    def start_cycle(self, cycle_index: int):
+        if cycle_index <= 0:
+            return
+        if self.first_cycle_start_time is None:
+            self.first_cycle_start_time = time.monotonic()
+        self.started_cycle_count = max(self.started_cycle_count, int(cycle_index))
+
+    def complete_cycle(self, cycle_index: int):
+        if cycle_index <= 0:
+            return
+        self.completed_cycle_count = max(self.completed_cycle_count, int(cycle_index))
+
+    def snapshot(self) -> ProgressSnapshot:
+        now = time.monotonic()
+        now_wall_time = datetime.now()
+        elapsed_s = max(now - self.process_start_time, 0.0)
+        executed_count = max(self.completed_cycle_count, 0)
+        avg_per_execution_s = None
+        estimated_total_s = None
+        remaining_s = None
+        time_limit_remaining_s = None
+        time_limit_reached = False
+        records_per_second = None
+        count_finish_time = None
+        count_estimate_stable = False
+        estimated_count_by_time_limit = None
+
+        if self.max_time_s > 0.0:
+            time_limit_remaining_s = max(self.max_time_s - elapsed_s, 0.0)
+            time_limit_reached = time_limit_remaining_s <= 0.0
+
+        if self.first_cycle_start_time is not None and executed_count > 0:
+            cycle_elapsed_s = max(now - self.first_cycle_start_time, 0.0)
+            if cycle_elapsed_s > 0.0:
+                avg_per_execution_s = cycle_elapsed_s / float(executed_count)
+                records_per_second = float(executed_count) / cycle_elapsed_s
+            setup_elapsed_s = max(self.first_cycle_start_time - self.process_start_time, 0.0)
+            if self.max_cycles > 0 and avg_per_execution_s is not None and np.isfinite(avg_per_execution_s):
+                estimated_total_s = setup_elapsed_s + avg_per_execution_s * float(self.max_cycles)
+                remaining_s = max(estimated_total_s - elapsed_s, 0.0)
+                count_finish_time = now_wall_time + timedelta(seconds=remaining_s)
+                count_estimate_stable = bool(
+                    executed_count >= 2
+                    and records_per_second is not None
+                    and np.isfinite(records_per_second)
+                    and records_per_second > 0.0
+                )
+            if self.max_time_s > 0.0 and avg_per_execution_s is not None and np.isfinite(avg_per_execution_s):
+                available_cycle_budget_s = max(self.max_time_s - setup_elapsed_s, 0.0)
+                estimated_count_by_time_limit = max(
+                    executed_count,
+                    int(np.ceil(available_cycle_budget_s / avg_per_execution_s)) if avg_per_execution_s > 0.0 else executed_count,
+                )
+
+        return ProgressSnapshot(
+            executed_count=executed_count,
+            max_count=self.max_cycles if self.max_cycles > 0 else None,
+            elapsed_s=elapsed_s,
+            avg_per_execution_s=avg_per_execution_s,
+            estimated_total_s=estimated_total_s,
+            remaining_s=remaining_s,
+            time_limit_s=self.max_time_s if self.max_time_s > 0.0 else None,
+            time_limit_remaining_s=time_limit_remaining_s,
+            time_limit_reached=time_limit_reached,
+            records_per_second=records_per_second,
+            count_finish_time=count_finish_time,
+            time_finish_time=self.time_finish_time,
+            count_estimate_stable=count_estimate_stable,
+            estimated_count_by_time_limit=estimated_count_by_time_limit,
+        )
+
+
+def format_duration(seconds: Optional[float]) -> str:
+    if seconds is None or not np.isfinite(seconds):
+        return "尚無資料"
+
+    total_seconds = max(float(seconds), 0.0)
+    if total_seconds < 60.0:
+        return f"{total_seconds:.1f}秒"
+
+    total_minutes = int(total_seconds // 60.0)
+    remaining_seconds = total_seconds - total_minutes * 60.0
+    if total_minutes < 60:
+        return f"{total_minutes}分 {remaining_seconds:.1f}秒"
+
+    hours = total_minutes // 60
+    minutes = total_minutes % 60
+    return f"{hours}小時 {minutes}分 {remaining_seconds:.1f}秒"
+
+
+def build_count_limit_summary_lines(snapshot: ProgressSnapshot):
+    if snapshot.max_count is None:
+        return []
+
+    segments = [f"目標 {snapshot.max_count} 筆"]
+    segments.extend(build_count_limit_segments(snapshot))
+    return [f"次數條件: {' | '.join(segments)}"]
+
+
+def build_time_limit_summary_lines(snapshot: ProgressSnapshot, progress_tracker: ProgressTracker):
+    if snapshot.time_limit_s is None:
+        return []
+
+    label = "完成時間條件" if progress_tracker.uses_target_time else "時間條件"
+    segments = []
+    if not progress_tracker.uses_target_time:
+        segments.append(f"上限 {format_duration(snapshot.time_limit_s)}")
+    segments.extend(build_time_limit_segments(snapshot, progress_tracker))
+    return [f"{label}: {' | '.join(segments)}"]
+
+
+def build_progress_summary_lines(progress_tracker: Optional[ProgressTracker]):
+    if progress_tracker is None:
+        return []
+
+    snapshot = progress_tracker.snapshot()
+    lines = [f"概況: {format_execution_progress(snapshot)} | 已花費 {format_duration(snapshot.elapsed_s)}"]
+
+    efficiency_segments = []
+    if snapshot.avg_per_execution_s is not None:
+        efficiency_segments.append(f"平均 {format_duration(snapshot.avg_per_execution_s)}/筆")
+    if snapshot.records_per_second is not None and np.isfinite(snapshot.records_per_second):
+        efficiency_segments.append(f"速度 {snapshot.records_per_second:.2f} 筆/秒")
+    if efficiency_segments:
+        lines.append(f"效率: {' | '.join(efficiency_segments)}")
+
+    lines.extend(build_count_limit_summary_lines(snapshot))
+    lines.extend(build_time_limit_summary_lines(snapshot, progress_tracker))
+    return lines
+
+
+def print_progress_summary(progress_tracker: Optional[ProgressTracker]):
+    for line in build_progress_summary_lines(progress_tracker):
+        print(line)
+
+
+def print_stage_header(title: str, progress_tracker: Optional[ProgressTracker] = None):
+    if LIVE_STATUS_PRINTER.enabled:
+        return
+
+    LIVE_STATUS_PRINTER.finish()
+    print(f"\n{'=' * 72}")
+    print(title)
+    if progress_tracker is not None:
+        print_progress_summary(progress_tracker)
+    print(f"{'=' * 72}")
+
+
+def wait_for_user_confirmation(prompt: str, skip: bool = False):
+    if skip:
+        print_when_not_live("Skipping initial target confirmation and continuing immediately.")
+        return
+
+    try:
+        LIVE_STATUS_PRINTER.clear()
+        input(f"{prompt}\nPress Enter to continue...")
+    except EOFError as exc:
+        raise RuntimeError(
+            "Initial target confirmation requested, but stdin is unavailable. "
+            "Use --skip-initial-target-confirmation to continue without waiting."
+        ) from exc
+
+
+def determine_initial_target_pose(
+    backend,
+    args,
+    rng: random.Random,
+    reset_pose: PoseTarget,
+    progress_tracker: Optional[ProgressTracker] = None,
+) -> PoseTarget:
+    if args.initial_target_mode == "manual":
+        print_stage_header("初始目標設定", progress_tracker=progress_tracker)
+        print_when_not_live("Move the robot to the first target pose manually before starting this node.")
+        initial_feedback_obs = wait_for_feedback_obs(backend, timeout_s=args.feedback_timeout_s)
+        target_pose = pose_from_feedback_obs(initial_feedback_obs)
+        return target_pose
+
+    print_stage_header("初始目標設定", progress_tracker=progress_tracker)
+    target_pose = sample_random_drop_pose(args, rng, reset_pose.quaternion)
+
+    current_pose = pose_from_feedback_obs(wait_for_feedback_obs(backend, timeout_s=args.feedback_timeout_s))
+    initial_target_path = build_drop_path(current_pose, target_pose, args)
+    execute_pose_sequence(
+        backend,
+        initial_target_path,
+        args,
+        stage_name="initial_target_move",
+        progress_tracker=progress_tracker,
+    )
+    wait_with_optional_recording(
+        backend,
+        args.stage_settle_wait_s,
+        progress_tracker=progress_tracker,
+    )
+
+    wait_for_user_confirmation(
+        "Initial target pose reached. Complete the scene setup, then confirm to continue.",
+        skip=args.skip_initial_target_confirmation,
+    )
+
+    confirmed_feedback_obs = wait_for_feedback_obs(backend, timeout_s=args.feedback_timeout_s)
+    confirmed_target_pose = pose_from_feedback_obs(confirmed_feedback_obs)
+    return confirmed_target_pose
+
+
+def main():
+    args = parse_args()
+    ensure_valid_args(args)
+
+    rng = random.Random(args.random_seed)
+    reset_pose = build_reset_pose(args)
+    obs_action_interval = 0.0 if args.obs_action_rate_hz == 0.0 else 1.0 / args.obs_action_rate_hz
+    backend = build_backend(args)
+    recorder = RecordingPublisher(backend, obs_action_interval)
+    progress_tracker = ProgressTracker(args.max_cycles, args.max_time, args.target_time)
+
+    # Handshake client — 與 recorder server 握手同步
+    handshake: Optional[HandshakeClient] = None
+    if args.handshake_port > 0:
+        handshake = HandshakeClient(args.handshake_host, args.handshake_port)
+        if not handshake.connect_with_retry(timeout_s=args.handshake_connect_timeout_s):
+            emit_runtime_note("[Handshake] Proceeding without handshake (no server connection).")
+            handshake = None
+
+    try:
+        if args.dry_run:
+            print_stage_header("Dry Run Mode", progress_tracker=progress_tracker)
+            print_when_not_live("Robot motion and /robot_state are simulated. No ROS topics or services will be used.")
+
+        initial_gripper_state = wait_for_gripper_feedback(backend, timeout_s=args.feedback_timeout_s)
+        if gripper_value_is_closed(initial_gripper_state):
+            backend.publish_gripper(close=False)
+            wait_with_optional_recording(
+                backend,
+                args.release_wait_s,
+                progress_tracker=progress_tracker,
+            )
+
+        target_pose = determine_initial_target_pose(
+            backend,
+            args,
+            rng,
+            reset_pose,
+            progress_tracker=progress_tracker,
+        )
+
+        print_stage_header("初始回零", progress_tracker=progress_tracker)
+        current_pose = pose_from_feedback_obs(wait_for_feedback_obs(backend, timeout_s=args.feedback_timeout_s))
+        reset_path = build_reset_path(current_pose, reset_pose, args)
+        execute_pose_sequence(
+            backend,
+            reset_path,
+            args,
+            stage_name="initial_reset",
+            progress_tracker=progress_tracker,
+        )
+
+        # 等待 Server 準備好，再開始第一個 cycle
+        if handshake is not None:
+            print_when_not_live("[Handshake] Waiting for server READY before first episode...")
+            if not handshake.wait_for_ready(timeout_s=args.handshake_ready_timeout_s):
+                raise TimeoutError(
+                    "Timed out waiting for recorder READY before the first episode. "
+                    "The recorder may still be saving or not fully armed."
+                )
+            handshake.clear_ready()
+
+        cycle_index = 1
+        stop_due_to_time_limit = False
+        while backend.is_running() and (args.max_cycles == 0 or cycle_index <= args.max_cycles):
+            if progress_tracker.snapshot().time_limit_reached:
+                stop_due_to_time_limit = True
+                emit_runtime_note("已達到時間限制，當前完整 cycle 已完成，停止開始下一個 cycle。")
+                break
+
+            progress_tracker.start_cycle(cycle_index)
+            print_stage_header(
+                format_cycle_stage_title("錄製階段", cycle_index, args.max_cycles),
+                progress_tracker=progress_tracker,
+            )
+            recorder.reset()
+
+            current_pose = pose_from_feedback_obs(wait_for_feedback_obs(backend, timeout_s=args.feedback_timeout_s))
+            if args.recording_start_delay_s > 0.0:
+                delayed_pose = wait_with_optional_recording(
+                    backend,
+                    args.recording_start_delay_s,
+                    recorder=recorder,
+                    progress_tracker=progress_tracker,
+                )
+                if delayed_pose is not None:
+                    current_pose = delayed_pose
+
+            recording_path = build_recording_path(current_pose, target_pose, args)
+            execute_pose_sequence(
+                backend,
+                recording_path,
+                args,
+                stage_name=f"recording_cycle_{cycle_index}",
+                recorder=recorder,
+                progress_tracker=progress_tracker,
+            )
+            wait_with_optional_recording(
+                backend,
+                args.stage_settle_wait_s,
+                recorder=recorder,
+                progress_tracker=progress_tracker,
+            )
+
+            backend.publish_gripper(close=True)
+            wait_with_optional_recording(
+                backend,
+                args.grip_wait_s,
+                recorder=recorder,
+                progress_tracker=progress_tracker,
+            )
+            print_when_not_live(f"本次錄製完成: {recorder.published_sample_count} 筆 /robot_state")
+
+            # 通知 Server 本次 episode 結束，請自動儲存
+            if handshake is not None:
+                handshake.send_done()
+
+            print_stage_header(
+                format_cycle_stage_title("重置階段", cycle_index, args.max_cycles),
+                progress_tracker=progress_tracker,
+            )
+            carry_pose = pose_from_feedback_obs(wait_for_feedback_obs(backend, timeout_s=args.feedback_timeout_s))
+            random_drop_pose = sample_random_drop_pose(args, rng, carry_pose.quaternion)
+            commanded_drop_pose = random_drop_pose.offset(dz=args.reset_release_z_offset_m)
+
+            drop_path = build_drop_path(carry_pose, commanded_drop_pose, args)
+            execute_pose_sequence(
+                backend,
+                drop_path,
+                args,
+                stage_name=f"drop_cycle_{cycle_index}",
+                progress_tracker=progress_tracker,
+            )
+            wait_with_optional_recording(
+                backend,
+                args.stage_settle_wait_s,
+                progress_tracker=progress_tracker,
+            )
+
+            backend.publish_gripper(close=False)
+            latest_pose = wait_with_optional_recording(
+                backend,
+                args.release_wait_s,
+                progress_tracker=progress_tracker,
+            )
+            if latest_pose is None:
+                latest_pose = pose_from_feedback_obs(wait_for_feedback_obs(backend, timeout_s=args.feedback_timeout_s))
+
+            target_pose = latest_pose
+            if not np.isclose(args.reset_release_z_offset_m, 0.0):
+                target_pose = random_drop_pose
+
+            current_pose = latest_pose
+            reset_path = build_reset_path(current_pose, reset_pose, args)
+            execute_pose_sequence(
+                backend,
+                reset_path,
+                args,
+                stage_name=f"reset_cycle_{cycle_index}",
+                progress_tracker=progress_tracker,
+            )
+            wait_with_optional_recording(
+                backend,
+                args.stage_settle_wait_s,
+                progress_tracker=progress_tracker,
+            )
+
+            # 等待 Server 儲存完成並送出 READY，再開始下一個 cycle
+            if handshake is not None:
+                print_when_not_live("[Handshake] Waiting for server READY before next episode...")
+                if not handshake.wait_for_ready(timeout_s=args.handshake_ready_timeout_s):
+                    raise TimeoutError(
+                        "Timed out waiting for recorder READY before the next episode. "
+                        "The previous episode may still be saving."
+                    )
+                handshake.clear_ready()
+
+            progress_tracker.complete_cycle(cycle_index)
+            cycle_index += 1
+
+        if handshake is not None and (
+            (args.max_cycles > 0 and cycle_index > args.max_cycles) or stop_due_to_time_limit
+        ):
+            if stop_due_to_time_limit:
+                emit_runtime_note("[Handshake] 已達到時間限制，通知 recorder 結束 session。")
+            else:
+                print_when_not_live("[Handshake] Max cycles reached. Requesting recorder session shutdown.")
+            handshake.send_finish()
+
+    except KeyboardInterrupt:
+        emit_runtime_note("Stopped by user.")
+    finally:
+        LIVE_STATUS_PRINTER.finish()
+        if handshake is not None:
+            handshake.stop()
+        backend.shutdown()
+
+
+if __name__ == "__main__":
+    main()
