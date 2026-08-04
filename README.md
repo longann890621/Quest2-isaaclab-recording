@@ -2,7 +2,55 @@
 
 這個專案是 Quest 2 在 IsaacLab 虛擬環境中錄製 GR1T2 demonstrations 的 GitHub 發佈包。
 
-它不取代也不搬動原本的工作區。預期原始環境仍然放在：
+它不包含完整的 IsaacLab 或 Isaac-GR00T，也不取代原本的工作區。這裡主要保存：
+
+- 錄製流程文件
+- 可重複執行的 shell scripts
+- Quest bridge 與 IsaacLab 錄製相關檔案的最終版快照
+- HDF5 dataset 的產生與發佈說明
+
+如果你是全新的使用者，請先完成下面的 prerequisites，再使用本 repo 的腳本。
+
+## Prerequisites
+
+### 必要
+
+請先安裝或準備：
+
+- Ubuntu / Linux workstation with NVIDIA GPU
+- NVIDIA driver, CUDA, Isaac Sim / IsaacLab 所需 GPU 環境
+- ROS 2 Humble
+- NVIDIA IsaacLab
+- Meta Quest 2
+- Quest bridge ROS 2 workspace
+
+預設路徑如下：
+
+```text
+~/ros2_ws
+~/IsaacLab
+```
+
+本 repo 的腳本預設會使用這些路徑。如果你的路徑不同，可以用環境變數覆蓋，例如：
+
+```bash
+ROS_WS=/path/to/ros2_ws bash scripts/start_dual_quest_bridge.sh
+ISAACLAB_DIR=/path/to/IsaacLab bash scripts/record_pickplace.sh
+```
+
+### 選用 / 後續流程
+
+如果你要把錄好的 `.hdf5` demonstrations 拿去做 VLA training、policy evaluation 或 Isaac GR00T 相關流程，請另外準備：
+
+```text
+~/Isaac-GR00T
+```
+
+Isaac-GR00T 對「錄製 demonstrations」不是第一步必要條件，但對後續訓練與模型工作通常會需要。
+
+## 這個 repo 和原始專案的關係
+
+預期原始環境仍然放在：
 
 ```text
 ~/ros2_ws
@@ -11,6 +59,22 @@
 ```
 
 本 repo 則放整理後的文件、啟動腳本，以及目前工作區版本的程式碼快照，方便上傳 GitHub 與日後復現。
+
+`scripts/` 裡的腳本預設會執行原始工作區中的檔案，例如：
+
+```text
+~/ros2_ws/src/quest_bridge/...
+~/IsaacLab/scripts/tools/record_gr1t2_quest2_demos.py
+```
+
+`snapshots/` 裡的檔案是建立此 repo 時的最終版參考。新的使用者可以：
+
+1. 先安裝 IsaacLab、ROS 2 Humble 與 Quest bridge。
+2. 將 `snapshots/quest_bridge/` 作為 Quest bridge source 參考或複製到自己的 ROS workspace。
+3. 將 `snapshots/isaaclab/` 中的檔案和自己的 IsaacLab 對應路徑比較或套用。
+4. 再使用 `scripts/` 裡的腳本啟動 bridge 與錄製流程。
+
+如果你直接修改 `snapshots/` 裡的 Python 檔，GitHub 會保存修改；但本機腳本預設仍會跑 `~/ros2_ws` 和 `~/IsaacLab` 裡的版本。要實際測試程式邏輯，請把修改同步到對應的原始工作區。
 
 ## 內容
 
